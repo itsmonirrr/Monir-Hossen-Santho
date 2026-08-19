@@ -15,7 +15,7 @@ export default function AccountSettings() {
 
   const [errorMessage, setErrorMessage] = useState('');
 
-  const handleSubmit = (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault();
     setErrorMessage('');
 
@@ -34,13 +34,17 @@ export default function AccountSettings() {
       return;
     }
 
-    const result = updateAccount(currentPassword, email, newPassword || null);
-    if (!result.success) {
-      setErrorMessage(result.error);
-    } else {
-      setCurrentPassword('');
-      setNewPassword('');
-      setConfirmPassword('');
+    try {
+      const result = await updateAccount(currentPassword, email, newPassword || null);
+      if (!result.success) {
+        setErrorMessage(result.error);
+      } else {
+        setCurrentPassword('');
+        setNewPassword('');
+        setConfirmPassword('');
+      }
+    } catch (err) {
+      setErrorMessage(err.message || 'Failed to update credentials.');
     }
   };
 

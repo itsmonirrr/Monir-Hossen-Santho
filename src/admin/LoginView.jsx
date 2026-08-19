@@ -10,7 +10,7 @@ export default function LoginView({ onBackToSite }) {
   const [error, setError] = useState('');
   const [isLoading, setIsLoading] = useState(false);
 
-  const handleSubmit = (e) => {
+  const handleSubmit = async (e) => {
     e.preventDefault();
     setError('');
 
@@ -31,13 +31,16 @@ export default function LoginView({ onBackToSite }) {
 
     setIsLoading(true);
 
-    setTimeout(() => {
-      const result = login(email, password);
+    try {
+      const result = await login(email, password);
       setIsLoading(false);
       if (!result.success) {
         setError(result.error);
       }
-    }, 400);
+    } catch (err) {
+      setIsLoading(false);
+      setError(err.message || 'Login failed.');
+    }
   };
 
   return (

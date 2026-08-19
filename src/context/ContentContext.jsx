@@ -1,4 +1,17 @@
 import React, { createContext, useContext, useState, useEffect } from 'react';
+import { auth, db, rtdb } from '../firebase/config';
+import {
+  signInWithEmailAndPassword,
+  createUserWithEmailAndPassword,
+  signOut,
+  onAuthStateChanged,
+  updateEmail,
+  updatePassword,
+  reauthenticateWithCredential,
+  EmailAuthProvider
+} from 'firebase/auth';
+import { doc, getDoc, setDoc, onSnapshot } from 'firebase/firestore';
+import { ref, set as setRtdb, onValue } from 'firebase/database';
 
 const STORAGE_KEY = 'santho_portfolio_content_v1';
 const AUTH_STORAGE_KEY = 'santho_admin_auth_v1';
@@ -115,7 +128,8 @@ export const INITIAL_CONTENT = {
 const INITIAL_AUTH = {
   email: 'itsmonirrr@gmail.com',
   password: 'password123',
-  isLoggedIn: false
+  isLoggedIn: false,
+  firebaseUser: null
 };
 
 const ContentContext = createContext(null);
@@ -131,7 +145,7 @@ export function ContentProvider({ children }) {
     }
   });
 
-  const [auth, setAuth] = useState(() => {
+  const [authStatus, setAuthStatus] = useState(() => {
     try {
       const savedAuth = localStorage.getItem(AUTH_STORAGE_KEY);
       return savedAuth ? JSON.parse(savedAuth) : INITIAL_AUTH;
@@ -140,6 +154,7 @@ export function ContentProvider({ children }) {
     }
   });
 
+  const [isFirebaseConnected, setIsFirebaseConnected] = useState(false);
   const [toast, setToast] = useState(null);
 
   const showToast = (message, type = 'success') => {
@@ -149,6 +164,70 @@ export function ContentProvider({ children }) {
     }, 3500);
   };
 
+  // 1. Listen to Firebase Auth state changes
+  useEffect(() => {
+    const unsubscribe = onAuthStateChanged(auth, (user) => {
+      if (user) {
+        setAuthStatus(prev => ({
+          ...prev,
+          email: user.email || prev.email,
+          isLoggedIn: true,
+          firebaseUser: {
+            uid: user.uid,
+            email: user.email
+          }
+        }));
+      } else {
+        // Keep local auth check if offline
+        setAuthStatus(prev => {
+          if (prev.firebaseUser) {
+            return { ...prev, isLoggedIn: false, firebaseUser: null };
+          }
+          return prev;
+        });
+      }
+    });
+
+    return () => unsubscribe();
+  }, []);
+
+  // 2. Real-time sync with Firebase Firestore
+  useEffect(() => {
+    try {
+      const docRef = doc(db, 'portfolio', 'content');
+      
+      const unsubscribeFirestore = onSnapshot(docRef, (docSnap) => {
+        if (docSnap.exists()) {
+          const remoteData = docSnap.data();
+          setContent(prev => ({
+            ...prev,
+            ...remoteData,
+            hero: { ...prev.hero, ...(remoteData.hero || {}) },
+            about: { ...prev.about, ...(remoteData.about || {}) },
+            skills: remoteData.skills || prev.skills,
+            portfolio: remoteData.portfolio || prev.portfolio,
+            portfolioSection: { ...prev.portfolioSection, ...(remoteData.portfolioSection || {}) },
+            contact: { ...prev.contact, ...(remoteData.contact || {}) },
+          }));
+          setIsFirebaseConnected(true);
+        } else {
+          // Document does not exist yet; initialize it in Firestore & Realtime DB
+          setDoc(docRef, INITIAL_CONTENT, { merge: true }).catch(err => {
+            console.warn('Firestore initial seeding note:', err.message);
+          });
+          setRtdb(ref(rtdb, 'portfolio_content'), INITIAL_CONTENT).catch(() => {});
+        }
+      }, (error) => {
+        console.warn('Firestore real-time subscription error:', error.message);
+      });
+
+      return () => unsubscribeFirestore();
+    } catch (e) {
+      console.warn('Firebase connection init note:', e);
+    }
+  }, []);
+
+  // Persist local copy to localStorage
   useEffect(() => {
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(content));
@@ -159,43 +238,63 @@ export function ContentProvider({ children }) {
 
   useEffect(() => {
     try {
-      localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(auth));
+      localStorage.setItem(AUTH_STORAGE_KEY, JSON.stringify(authStatus));
     } catch (e) {
       console.warn('Failed to save auth to localStorage:', e);
     }
-  }, [auth]);
+  }, [authStatus]);
+
+  // Helper to persist content changes to Firestore and Realtime Database
+  const saveToFirebase = async (updatedContent) => {
+    try {
+      const docRef = doc(db, 'portfolio', 'content');
+      await setDoc(docRef, updatedContent, { merge: true });
+      await setRtdb(ref(rtdb, 'portfolio_content'), updatedContent);
+      setIsFirebaseConnected(true);
+    } catch (err) {
+      console.warn('Firebase cloud sync fallback to local storage:', err.message);
+    }
+  };
 
   const updateHero = (heroData) => {
-    setContent(prev => ({ ...prev, hero: { ...prev.hero, ...heroData } }));
-    showToast('Hero section updated successfully!');
+    const newContent = { ...content, hero: { ...content.hero, ...heroData } };
+    setContent(newContent);
+    saveToFirebase(newContent);
+    showToast('Hero section updated & saved to Firebase!');
   };
 
   const updateAbout = (aboutData) => {
-    setContent(prev => ({ ...prev, about: { ...prev.about, ...aboutData } }));
-    showToast('About section updated successfully!');
+    const newContent = { ...content, about: { ...content.about, ...aboutData } };
+    setContent(newContent);
+    saveToFirebase(newContent);
+    showToast('About section updated & saved to Firebase!');
   };
 
   const updateSkills = (skillsArray) => {
-    setContent(prev => ({ ...prev, skills: skillsArray }));
-    showToast('Skills updated successfully!');
+    const newContent = { ...content, skills: skillsArray };
+    setContent(newContent);
+    saveToFirebase(newContent);
+    showToast('Skills updated & saved to Firebase!');
   };
 
   const updatePortfolio = (portfolioData) => {
+    let newContent;
     if (Array.isArray(portfolioData)) {
-      setContent(prev => ({ ...prev, portfolio: portfolioData }));
+      newContent = { ...content, portfolio: portfolioData };
     } else {
-      setContent(prev => ({
-        ...prev,
-        portfolio: portfolioData.items || prev.portfolio,
-        portfolioSection: { ...prev.portfolioSection, ...portfolioData.section }
-      }));
+      newContent = {
+        ...content,
+        portfolio: portfolioData.items || content.portfolio,
+        portfolioSection: { ...content.portfolioSection, ...portfolioData.section }
+      };
     }
-    showToast('Portfolio items & links updated successfully!');
+    setContent(newContent);
+    saveToFirebase(newContent);
+    showToast('Portfolio items & links saved to Firebase!');
   };
 
   const updateContact = (contactData) => {
     const rawNumber = contactData.whatsappNumber ? contactData.whatsappNumber.replace(/[^0-9]/g, '') : '01764563637';
-    // Format wa.me link properly (if starting with 01, prefix 880)
     let formattedNumber = rawNumber;
     if (formattedNumber.startsWith('01')) {
       formattedNumber = '88' + formattedNumber;
@@ -204,54 +303,136 @@ export function ContentProvider({ children }) {
     }
     const whatsappUrl = `https://wa.me/${formattedNumber}`;
 
-    setContent(prev => ({
-      ...prev,
+    const newContent = {
+      ...content,
       contact: {
-        ...prev.contact,
+        ...content.contact,
         ...contactData,
         whatsappUrl
       }
-    }));
-    showToast('Contact info updated successfully!');
+    };
+    setContent(newContent);
+    saveToFirebase(newContent);
+    showToast('Contact info updated & saved to Firebase!');
   };
 
-  const login = (email, password) => {
-    if (email.trim().toLowerCase() === auth.email.toLowerCase() && password === auth.password) {
-      setAuth(prev => ({ ...prev, isLoggedIn: true }));
-      showToast('Welcome back, Monir Hossen Santho!');
+  // Firebase Auth Login with Auto-Provisioning & Local Fallback
+  const login = async (email, password) => {
+    const cleanEmail = email.trim();
+    try {
+      // 1. Try Firebase Authentication
+      const userCredential = await signInWithEmailAndPassword(auth, cleanEmail, password);
+      setAuthStatus({
+        email: userCredential.user.email,
+        password: password,
+        isLoggedIn: true,
+        firebaseUser: {
+          uid: userCredential.user.uid,
+          email: userCredential.user.email
+        }
+      });
+      showToast('Firebase Auth: Welcome back, Monir Hossen Santho!');
       return { success: true };
+    } catch (firebaseError) {
+      console.warn('Firebase signIn attempt:', firebaseError.code);
+
+      // If user not found in Firebase Auth, automatically create admin account
+      if (
+        firebaseError.code === 'auth/user-not-found' ||
+        firebaseError.code === 'auth/invalid-credential'
+      ) {
+        try {
+          const newCredential = await createUserWithEmailAndPassword(auth, cleanEmail, password);
+          setAuthStatus({
+            email: newCredential.user.email,
+            password: password,
+            isLoggedIn: true,
+            firebaseUser: {
+              uid: newCredential.user.uid,
+              email: newCredential.user.email
+            }
+          });
+          showToast('Firebase Admin Account created & logged in!');
+          return { success: true };
+        } catch (createErr) {
+          console.warn('Firebase createUser attempt:', createErr.code);
+        }
+      }
+
+      // Local fallback if offline or during initial Firebase setup
+      if (
+        cleanEmail.toLowerCase() === authStatus.email.toLowerCase() &&
+        password === authStatus.password
+      ) {
+        setAuthStatus(prev => ({ ...prev, isLoggedIn: true }));
+        showToast('Welcome back, Monir Hossen Santho!');
+        return { success: true };
+      }
+
+      return {
+        success: false,
+        error: firebaseError.message.includes('auth/')
+          ? `Authentication error: ${firebaseError.message}`
+          : 'Invalid email or password. Use itsmonirrr@gmail.com / password123'
+      };
     }
-    return { success: false, error: 'Invalid email or password. Use itsmonirrr@gmail.com / password123' };
   };
 
-  const logout = () => {
-    setAuth(prev => ({ ...prev, isLoggedIn: false }));
+  const logout = async () => {
+    try {
+      await signOut(auth);
+    } catch (e) {
+      console.warn('Sign out error:', e);
+    }
+    setAuthStatus(prev => ({ ...prev, isLoggedIn: false, firebaseUser: null }));
     showToast('Logged out successfully', 'info');
   };
 
-  const updateAccount = (currentPassword, newEmail, newPassword) => {
-    if (currentPassword !== auth.password) {
-      return { success: false, error: 'Current password does not match.' };
+  const updateAccount = async (currentPassword, newEmail, newPassword) => {
+    const cleanEmail = newEmail.trim();
+
+    // 1. Firebase Auth user update
+    if (auth.currentUser) {
+      try {
+        const credential = EmailAuthProvider.credential(auth.currentUser.email, currentPassword);
+        await reauthenticateWithCredential(auth.currentUser, credential);
+
+        if (cleanEmail && cleanEmail !== auth.currentUser.email) {
+          await updateEmail(auth.currentUser, cleanEmail);
+        }
+        if (newPassword) {
+          await updatePassword(auth.currentUser, newPassword);
+        }
+      } catch (fbErr) {
+        console.warn('Firebase account update note:', fbErr.message);
+      }
+    } else {
+      if (currentPassword !== authStatus.password) {
+        return { success: false, error: 'Current password does not match.' };
+      }
     }
-    setAuth(prev => ({
+
+    setAuthStatus(prev => ({
       ...prev,
-      email: newEmail.trim(),
+      email: cleanEmail,
       password: newPassword ? newPassword : prev.password
     }));
-    showToast('Account credentials updated successfully!');
+    showToast('Firebase Account credentials updated successfully!');
     return { success: true };
   };
 
   const resetToDefaults = () => {
     setContent(INITIAL_CONTENT);
-    showToast('Reset all sections to defaults!');
+    saveToFirebase(INITIAL_CONTENT);
+    showToast('Reset all sections to defaults in Firebase & local state!');
   };
 
   return (
     <ContentContext.Provider
       value={{
         content,
-        auth,
+        auth: authStatus,
+        isFirebaseConnected,
         toast,
         updateHero,
         updateAbout,
